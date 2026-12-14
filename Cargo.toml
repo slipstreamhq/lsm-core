@@ -1,0 +1,23 @@
+[package]
+name         = "lsm-core"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "Apache-2.0 OR MIT"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/lsm-core"
+readme       = "README.md"
+description  = "Pure-Rust, runtime-agnostic sans-IO LSM KV storage core: indexed multi-block SSTables, Kirsch-Mitzenmacher Bloom filters, LZ4/Zstd + AES-256-GCM KMS envelope pipeline, epoch-fenced manifests, and leveled compaction planner."
+keywords     = ["lsm", "sstable", "bloom-filter", "kv", "object-store"]
+categories   = ["database-implementations", "encoding", "data-structures"]
+
+[features]
+default = []
+zstd    = ["dep:zstd"]
+
+[dependencies]
+aes-gcm   = "0.10"
+getrandom = "0.2"
+lz4_flex  = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+zeroize   = "1"
+zstd      = { version = "0.13", optional = true }
