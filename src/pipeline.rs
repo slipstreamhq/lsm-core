@@ -1,10 +1,10 @@
 //! Composable storage payload pipeline: block compression (`None`, `Lz4`, optional `Zstd`),
 //! pluggable [`KmsProvider`] envelope encryption (`AES-256-GCM` with per-object random 256-bit
-//! DEKs, zeroized key material, and key/epoch AAD binding), and CRC32C-verified binary
-//! [`EnvelopePipeline`] framing.
+//! DEKs, zeroized key material, injectable [`EntropySource`], and key/epoch AAD binding), and
+//! CRC32C-verified binary [`EnvelopePipeline`] framing.
 
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::fmt;
-use std::{collections::BTreeMap, sync::Arc};
 
 use aes_gcm::{
     Aes256Gcm, Key, Nonce,
@@ -35,6 +35,46 @@ const CODEC_ZSTD: u8 = 2;
 
 const CIPHER_NONE: u8 = 0;
 const CIPHER_AES256_GCM: u8 = 1;
+
+/// Cryptographically secure random byte source used to mint per-object 256-bit
+/// DEKs and 96-bit AES-256-GCM nonces.
+///
+/// Under `feature = "std"`, `OsEntropy` is installed by default on
+/// [`EnvelopePipeline`] and [`StaticKeyKms`]. Under `#![no_std]` bare-metal
+/// builds, callers must inject a hardware CSPRNG (`RDRAND`/`RNDR` or platform
+/// DRBG) via `with_entropy`; encryption fails closed if no [`EntropySource`] is
+/// configured.
+pub trait EntropySource: fmt::Debug + Send + Sync + 'static {
+    /// Fills `dst` with cryptographically strong random bytes.
+    ///
+    /// # Errors
+    /// Returns [`LsmCoreError::Crypto`] if the underlying CSPRNG fails.
+    fn fill_bytes(&self, dst: &mut [u8]) -> Result<(), LsmCoreError>;
+}
+
+/// OS-backed [`EntropySource`] delegating to `getrandom::getrandom`.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OsEntropy;
+
+#[cfg(feature = "std")]
+impl EntropySource for OsEntropy {
+    fn fill_bytes(&self, dst: &mut [u8]) -> Result<(), LsmCoreError> {
+        getrandom::getrandom(dst)
+            .map_err(|err| LsmCoreError::Crypto(format!("CSPRNG failed: {err}")))
+    }
+}
+
+fn default_entropy() -> Option<Arc<dyn EntropySource>> {
+    #[cfg(feature = "std")]
+    {
+        Some(Arc::new(OsEntropy))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        None
+    }
+}
 
 /// Block compression codec applied before optional envelope encryption.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +130,7 @@ pub trait KmsProvider: fmt::Debug + Send + Sync + 'static {
 pub struct StaticKeyKms {
     active_key_id: String,
     keys: BTreeMap<String, [u8; 32]>,
+    entropy: Option<Arc<dyn EntropySource>>,
 }
 
 impl Drop for StaticKeyKms {
@@ -105,12 +146,16 @@ impl fmt::Debug for StaticKeyKms {
         f.debug_struct("StaticKeyKms")
             .field("active_key_id", &self.active_key_id)
             .field("key_count", &self.keys.len())
+            .field("has_entropy", &self.entropy.is_some())
             .finish()
     }
 }
 
 impl StaticKeyKms {
     /// Creates a [`StaticKeyKms`] with one initial active 256-bit Key Encryption Key.
+    ///
+    /// Under `#![no_std]` builds, call [`Self::with_entropy`] before wrapping DEKs
+    /// or [`KmsProvider::wrap_dek`] will fail closed.
     ///
     /// # Errors
     /// Returns [`LsmCoreError::InvalidConfig`] if `active_key_id` is empty or exceeds
@@ -127,7 +172,15 @@ impl StaticKeyKms {
         Ok(Self {
             active_key_id: id,
             keys,
+            entropy: default_entropy(),
         })
+    }
+
+    /// Configures the [`EntropySource`] used to mint 96-bit AES-GCM nonces during DEK wrapping.
+    #[must_use]
+    pub fn with_entropy(mut self, entropy: Arc<dyn EntropySource>) -> Self {
+        self.entropy = Some(entropy);
+        self
     }
 
     /// Registers an additional historical or rotated KEK so older objects remain readable,
@@ -166,9 +219,13 @@ impl KmsProvider for StaticKeyKms {
             .keys
             .get(key_id)
             .ok_or_else(|| LsmCoreError::Crypto(format!("unknown KMS key_id `{key_id}`")))?;
+        let entropy = self.entropy.as_ref().ok_or_else(|| {
+            LsmCoreError::Crypto(String::from(
+                "no EntropySource configured on StaticKeyKms (required under no_std)",
+            ))
+        })?;
         let mut nonce_bytes = [0u8; 12];
-        getrandom::getrandom(&mut nonce_bytes)
-            .map_err(|err| LsmCoreError::Crypto(format!("CSPRNG failed: {err}")))?;
+        entropy.fill_bytes(&mut nonce_bytes)?;
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(kek));
         let ciphertext = cipher
             .encrypt(
@@ -227,6 +284,7 @@ impl KmsProvider for StaticKeyKms {
 pub struct EnvelopePipeline {
     compression: CompressionCodec,
     kms: Option<Arc<dyn KmsProvider>>,
+    entropy: Option<Arc<dyn EntropySource>>,
 }
 
 impl Default for EnvelopePipeline {
@@ -234,6 +292,7 @@ impl Default for EnvelopePipeline {
         Self {
             compression: CompressionCodec::Lz4,
             kms: None,
+            entropy: default_entropy(),
         }
     }
 }
@@ -245,6 +304,7 @@ impl EnvelopePipeline {
         Self {
             compression,
             kms: None,
+            entropy: default_entropy(),
         }
     }
 
@@ -252,6 +312,16 @@ impl EnvelopePipeline {
     #[must_use]
     pub fn with_kms(mut self, kms: Arc<dyn KmsProvider>) -> Self {
         self.kms = Some(kms);
+        self
+    }
+
+    /// Configures the [`EntropySource`] used to generate per-object DEKs and nonces.
+    ///
+    /// Required when encrypting under `#![no_std]` builds; omitted encryption calls
+    /// fail closed with [`LsmCoreError::Crypto`].
+    #[must_use]
+    pub fn with_entropy(mut self, entropy: Arc<dyn EntropySource>) -> Self {
+        self.entropy = Some(entropy);
         self
     }
 
@@ -273,7 +343,8 @@ impl EnvelopePipeline {
     /// and frames `raw` with a CRC32C-protected v1 [`ENVELOPE_MAGIC`] envelope.
     ///
     /// # Errors
-    /// Returns [`LsmCoreError`] on oversized payloads, compression failures, or KMS/encryption errors.
+    /// Returns [`LsmCoreError`] on oversized payloads, compression failures, missing entropy
+    /// under `#![no_std]`, or KMS/encryption errors.
     pub fn encode(
         &self,
         raw: &[u8],
@@ -297,15 +368,20 @@ impl EnvelopePipeline {
                         "active KMS key_id has invalid length",
                     )));
                 }
+                let entropy = self.entropy.as_ref().ok_or_else(|| {
+                    LsmCoreError::Crypto(String::from(
+                        "no EntropySource configured on EnvelopePipeline (required under no_std)",
+                    ))
+                })?;
                 let mut dek = [0u8; 32];
                 let mut nonce_bytes = [0u8; 12];
-                if let Err(err) = getrandom::getrandom(&mut dek) {
+                if let Err(err) = entropy.fill_bytes(&mut dek) {
                     dek.zeroize();
-                    return Err(LsmCoreError::Crypto(format!("CSPRNG DEK error: {err}")));
+                    return Err(err);
                 }
-                if let Err(err) = getrandom::getrandom(&mut nonce_bytes) {
+                if let Err(err) = entropy.fill_bytes(&mut nonce_bytes) {
                     dek.zeroize();
-                    return Err(LsmCoreError::Crypto(format!("CSPRNG nonce error: {err}")));
+                    return Err(err);
                 }
 
                 let wrapped = match kms.wrap_dek(key_id, &dek) {

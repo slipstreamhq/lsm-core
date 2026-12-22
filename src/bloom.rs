@@ -1,6 +1,8 @@
 //! Pure-Rust Kirsch-Mitzenmacher double-hashing [`BloomFilter`] for O(1) negative
 //! SSTable lookups without issuing object-store `Range` GETs.
 
+use alloc::{format, string::String, vec, vec::Vec};
+
 use crate::{crc32c, error::LsmCoreError};
 
 /// Hard ceiling on serialized Bloom filter bit-array bytes (`4 MiB`).
@@ -30,7 +32,9 @@ impl BloomFilter {
             .saturating_mul(bpk)
             .div_ceil(8)
             .clamp(8, MAX_BLOOM_BYTES);
-        let num_hashes = (((bpk as f64) * core::f64::consts::LN_2).round() as usize)
+        // Fixed-point integer approximation of round(bpk * ln(2)) — bit-identical to
+        // ((bpk as f64) * LN_2).round() across all bpk in 4..=32 without floating point.
+        let num_hashes = ((bpk.saturating_mul(693_147).saturating_add(500_000)) / 1_000_000)
             .clamp(1, usize::from(MAX_BLOOM_HASHES)) as u8;
         Self {
             num_hashes,

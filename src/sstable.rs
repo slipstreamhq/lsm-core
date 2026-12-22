@@ -13,6 +13,8 @@
 //!   `GAKI` CRC32C block index, `GABL` [`BloomFilter`], per-block compression + AES-256-GCM AAD
 //!   authentication).
 
+use alloc::{borrow::ToOwned, format, string::String, vec, vec::Vec};
+
 use crate::{bloom::BloomFilter, crc32c, error::LsmCoreError, pipeline::EnvelopePipeline};
 
 /// Hard ceiling on object-store key/prefix UTF-8 byte length (`1024` bytes, matching AWS S3).

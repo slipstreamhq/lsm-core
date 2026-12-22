@@ -2,7 +2,11 @@
 //! tombstone reclamation (`LSM-2`), SSTable chunk splitting, block binary search, and
 //! MemTable range extraction.
 
-use std::collections::{BTreeMap, VecDeque};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec,
+    vec::Vec,
+};
 
 use crate::sstable::{KvManifest, KvRecord, KvSstIndex, KvSstMeta, KvValue, MAX_KV_LSM_LEVELS};
 

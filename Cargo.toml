@@ -1,23 +1,26 @@
 [package]
 name         = "lsm-core"
-version      = "0.1.0"
+version      = "0.2.0"
 edition      = "2024"
 rust-version = "1.92"
 license      = "Apache-2.0 OR MIT"
 authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
 repository   = "https://github.com/slipstreamhq/lsm-core"
 readme       = "README.md"
-description  = "Pure-Rust, runtime-agnostic sans-IO LSM KV storage core: indexed multi-block SSTables, Kirsch-Mitzenmacher Bloom filters, LZ4/Zstd + AES-256-GCM KMS envelope pipeline, epoch-fenced manifests, and leveled compaction planner."
-keywords     = ["lsm", "sstable", "bloom-filter", "kv", "object-store"]
-categories   = ["database-implementations", "encoding", "data-structures"]
+description  = "Pure-Rust, #![no_std] + alloc, runtime-agnostic sans-IO LSM KV storage core and opt-in disaggregated LSM engine: indexed multi-block SSTables, Kirsch-Mitzenmacher Bloom filters, LZ4/Zstd + AES-256-GCM KMS envelope pipeline, epoch-fenced manifests, and leveled compaction."
+keywords     = ["lsm", "sstable", "bloom-filter", "kv", "no-std"]
+categories   = ["database-implementations", "encoding", "data-structures", "no-std"]
 
 [features]
-default = []
-zstd    = ["dep:zstd"]
+default = ["std"]
+std     = ["dep:getrandom", "lz4_flex/std", "aes-gcm/std", "zeroize/std", "s3-core?/std"]
+zstd    = ["std", "dep:zstd"]
+engine  = ["dep:s3-core"]
 
 [dependencies]
-aes-gcm   = "0.10"
-getrandom = "0.2"
-lz4_flex  = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
-zeroize   = "1"
+aes-gcm   = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+getrandom = { version = "0.2", optional = true }
+lz4_flex  = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+s3-core   = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "15f60e8", default-features = false, optional = true }
+zeroize   = { version = "1", default-features = false, features = ["alloc"] }
 zstd      = { version = "0.13", optional = true }

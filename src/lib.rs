@@ -1,27 +1,49 @@
-//! Pure-Rust, runtime-agnostic, sans-IO disaggregated LSM key-value storage core
-//! (`#![forbid(unsafe_code)]`, zero async runtime, zero I/O lock-in).
+//! Pure-Rust `#![no_std]` + `alloc`, runtime-agnostic, sans-IO disaggregated LSM
+//! key-value storage core and opt-in runtime-agnostic LSM engine
+//! (`#![forbid(unsafe_code)]`, zero async runtime lock-in).
 //!
 //! Provides the complete on-disk & object-store format layer for SlateDB / Flink-ForSt style
 //! disaggregated LSM engines:
 //! - [`bloom`]: Kirsch-Mitzenmacher double-hashing [`BloomFilter`] with CRC32C framing.
 //! - [`pipeline`]: Pure-Rust LZ4 (plus optional `zstd`) compression and pluggable
-//!   [`KmsProvider`] AES-256-GCM envelope encryption with `(aad_context, fence_epoch)` AAD
-//!   authentication and key zeroization.
+//!   [`KmsProvider`] AES-256-GCM envelope encryption with injectable [`EntropySource`],
+//!   `(aad_context, fence_epoch)` AAD authentication, and key zeroization.
 //! - [`sstable`]: Multi-block sorted SSTables (`GAKS` / `GAKI` / `GAKF`), group-committed WAL
 //!   batches (`GAKW`), epoch-fenced leveled manifests (`GAKM`), and path-safe [`LsmKeySpace`].
 //! - [`compaction`]: Deterministic leveled compaction planning, bottommost-only tombstone
 //!   reclamation, non-overlapping chunk splitting, and binary-search block routing.
+//! - `engine` (opt-in feature `engine`): Complete `#![no_std]` disaggregated `LsmEngine`
+//!   over any `s3_core::ObjectStore`, `LsmBlockCache`, and `LsmRuntime`.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(doc, deny(rustdoc::broken_intra_doc_links))]
 
+extern crate alloc;
+
 pub mod bloom;
 pub mod compaction;
+#[cfg(feature = "engine")]
+pub mod engine;
+#[cfg(feature = "engine")]
+pub mod engine_error;
 pub mod error;
+#[cfg(feature = "engine")]
+mod oneshot;
 pub mod pipeline;
 pub mod sstable;
 
+#[cfg(feature = "engine")]
+pub use crate::{
+    engine::{
+        BoxCacheFuture, InMemoryBlockCache, LsmBlockCache, LsmDurabilityMode, LsmEngine,
+        LsmRuntime, LsmStoreConfig, LsmStoreMetrics, NoopBlockCache,
+    },
+    engine_error::LsmError,
+};
+#[cfg(feature = "std")]
+pub use crate::pipeline::OsEntropy;
 pub use crate::{
     bloom::{BLOOM_MAGIC, BloomFilter, MAX_BLOOM_BYTES, MAX_BLOOM_HASHES},
     compaction::{
@@ -30,8 +52,9 @@ pub use crate::{
     },
     error::LsmCoreError,
     pipeline::{
-        CompressionCodec, ENVELOPE_MAGIC, ENVELOPE_VERSION, EnvelopePipeline, KmsProvider,
-        MAX_ENVELOPE_RAW_BYTES, MAX_KEY_ID_BYTES, MAX_WRAPPED_DEK_BYTES, StaticKeyKms,
+        CompressionCodec, ENVELOPE_MAGIC, ENVELOPE_VERSION, EntropySource, EnvelopePipeline,
+        KmsProvider, MAX_ENVELOPE_RAW_BYTES, MAX_KEY_ID_BYTES, MAX_WRAPPED_DEK_BYTES,
+        StaticKeyKms,
     },
     sstable::{
         BuiltKvSstable, DEFAULT_KV_SST_BLOCK_BYTES, KV_MANIFEST_MAGIC, KV_MANIFEST_VERSION,
@@ -45,25 +68,85 @@ pub use crate::{
     },
 };
 
-/// Pure-Rust Castagnoli CRC32C checksum used across manifests, WAL batches, SSTables,
-/// Bloom filters, and envelope frames.
-#[must_use]
-pub fn crc32c(data: &[u8]) -> u32 {
-    const POLY: u32 = 0x82F6_3B78;
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (POLY & mask);
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+const fn make_crc32c_tables() -> [[u32; 256]; 16] {
+    let mut tables = [[0u32; 256]; 16];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ CRC32C_POLY;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
         }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 16 {
+        let mut idx = 0usize;
+        while idx < 256 {
+            let prev = tables[t - 1][idx];
+            tables[t][idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            idx += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
+static CRC32C_TABLES: [[u32; 256]; 16] = make_crc32c_tables();
+
+/// Incrementally updates a Castagnoli CRC32C checksum using slicing-by-16 tables.
+#[must_use]
+pub fn crc32c_update(initial_crc: u32, data: &[u8]) -> u32 {
+    let mut crc = !initial_crc;
+    let (chunks, tail) = data.as_chunks::<16>();
+    for c in chunks {
+        let w0 = crc ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        let w1 = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        let w2 = u32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+        let w3 = u32::from_le_bytes([c[12], c[13], c[14], c[15]]);
+        crc = CRC32C_TABLES[15][(w0 & 0xFF) as usize]
+            ^ CRC32C_TABLES[14][((w0 >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[13][((w0 >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[12][((w0 >> 24) & 0xFF) as usize]
+            ^ CRC32C_TABLES[11][(w1 & 0xFF) as usize]
+            ^ CRC32C_TABLES[10][((w1 >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[9][((w1 >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[8][((w1 >> 24) & 0xFF) as usize]
+            ^ CRC32C_TABLES[7][(w2 & 0xFF) as usize]
+            ^ CRC32C_TABLES[6][((w2 >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[5][((w2 >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[4][((w2 >> 24) & 0xFF) as usize]
+            ^ CRC32C_TABLES[3][(w3 & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((w3 >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[1][((w3 >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[0][((w3 >> 24) & 0xFF) as usize];
+    }
+    for &b in tail {
+        crc = CRC32C_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
 
+/// Pure-Rust slicing-by-16 Castagnoli CRC32C checksum used across manifests, WAL batches,
+/// SSTables, Bloom filters, and envelope frames.
+#[inline]
+#[must_use]
+pub fn crc32c(data: &[u8]) -> u32 {
+    crc32c_update(0, data)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use alloc::{format, sync::Arc, vec, vec::Vec};
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
 
@@ -88,13 +171,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn crc32c_matches_rfc3720_test_vector() {
-        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    #[derive(Debug)]
+    struct TestEntropy(AtomicU64);
+
+    impl TestEntropy {
+        fn new(seed: u64) -> Arc<Self> {
+            Arc::new(Self(AtomicU64::new(seed)))
+        }
+    }
+
+    impl EntropySource for TestEntropy {
+        fn fill_bytes(&self, dst: &mut [u8]) -> Result<(), LsmCoreError> {
+            let mut x = self.0.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+            for slot in dst.iter_mut() {
+                x = x
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                *slot = (x >> 24) as u8;
+            }
+            Ok(())
+        }
+    }
+
+    fn crc32c_bitwise_reference(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (CRC32C_POLY & mask);
+            }
+        }
+        !crc
     }
 
     #[test]
-    fn bloom_filter_zero_false_negatives_and_low_fpr() {
+    fn crc32c_slicing16_matches_rfc3720_and_bitwise_reference() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        let mut buf = Vec::with_capacity(260);
+        for len in 0..=257usize {
+            buf.clear();
+            for i in 0..len {
+                buf.push(((i * 31 + 17) & 0xFF) as u8);
+            }
+            let expected = crc32c_bitwise_reference(&buf);
+            assert_eq!(crc32c(&buf), expected, "mismatch at len {len}");
+            let split = len / 2;
+            let inc = crc32c_update(crc32c(&buf[..split]), &buf[split..]);
+            assert_eq!(inc, expected, "incremental mismatch at len {len}");
+        }
+    }
+
+    #[test]
+    fn bloom_filter_fixed_point_num_hashes_and_low_fpr() {
+        // Verify fixed-point integer num_hashes matches exact round(bpk * ln(2)) for 4..=32.
+        let expected_k: [u8; 29] = [
+            3, 3, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11, 12, 12, 13, 14, 15, 15, 16, 16, 16, 16, 16,
+            16, 16, 16, 16, 16,
+        ];
+        for (idx, bpk) in (4..=32).enumerate() {
+            assert_eq!(
+                BloomFilter::with_capacity(100, bpk).num_hashes(),
+                expected_k[idx],
+                "num_hashes mismatch at bpk={bpk}"
+            );
+        }
+
         let mut bloom = BloomFilter::with_capacity(500, 10);
         for i in 0..500u32 {
             bloom.insert(format!("key-{i:04}").as_bytes());
@@ -120,15 +262,31 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "std"))]
+    #[test]
+    fn no_std_encryption_fails_closed_without_entropy_source() {
+        let kms = Arc::new(StaticKeyKms::new("kek-v1", [0x11; 32]).unwrap());
+        let p = EnvelopePipeline::new(CompressionCodec::Lz4).with_kms(kms);
+        assert!(matches!(
+            p.encode(b"secret", "aad", 1),
+            Err(LsmCoreError::Crypto(_))
+        ));
+    }
+
     #[test]
     fn envelope_pipeline_compression_kms_rotation_and_aad_binding() {
-        let kms_v1: Arc<dyn KmsProvider> =
-            Arc::new(StaticKeyKms::new("kek-v1", [0x11; 32]).expect("kms v1"));
+        let ent = TestEntropy::new(0x1234_5678);
+        let kms_v1: Arc<dyn KmsProvider> = Arc::new(
+            StaticKeyKms::new("kek-v1", [0x11; 32])
+                .expect("kms v1")
+                .with_entropy(ent.clone()),
+        );
         let kms_v2: Arc<dyn KmsProvider> = Arc::new(
             StaticKeyKms::new("kek-v2", [0x22; 32])
                 .expect("kms v2")
                 .add_key("kek-v1", [0x11; 32], false)
-                .expect("retain kek-v1"),
+                .expect("retain kek-v1")
+                .with_entropy(ent.clone()),
         );
         let payload = b"highly repetitive payload for compression ".repeat(64);
         let aad_key = "app/wal/000001.kwal";
@@ -143,8 +301,12 @@ mod tests {
         let codecs = [CompressionCodec::None, CompressionCodec::Lz4];
 
         for codec in codecs {
-            let p_v1 = EnvelopePipeline::new(codec).with_kms(Arc::clone(&kms_v1));
-            let p_v2 = EnvelopePipeline::new(codec).with_kms(Arc::clone(&kms_v2));
+            let p_v1 = EnvelopePipeline::new(codec)
+                .with_kms(Arc::clone(&kms_v1))
+                .with_entropy(ent.clone());
+            let p_v2 = EnvelopePipeline::new(codec)
+                .with_kms(Arc::clone(&kms_v2))
+                .with_entropy(ent.clone());
             let sealed = p_v1.encode(&payload, aad_key, 7).expect("seal v1");
             if codec != CompressionCodec::None {
                 assert!(sealed.len() < payload.len() / 2);
@@ -183,9 +345,15 @@ mod tests {
         assert!(LsmKeySpace::new("a/../b").is_err());
         assert!(LsmKeySpace::new("bad\nkey").is_err());
 
-        let kms: Arc<dyn KmsProvider> =
-            Arc::new(StaticKeyKms::new("kv-kek-1", [0x31; 32]).expect("kms"));
-        let pipeline = EnvelopePipeline::new(CompressionCodec::Lz4).with_kms(kms);
+        let ent = TestEntropy::new(0x9988_7766);
+        let kms: Arc<dyn KmsProvider> = Arc::new(
+            StaticKeyKms::new("kv-kek-1", [0x31; 32])
+                .expect("kms")
+                .with_entropy(ent.clone()),
+        );
+        let pipeline = EnvelopePipeline::new(CompressionCodec::Lz4)
+            .with_kms(kms)
+            .with_entropy(ent);
 
         let mut records = Vec::new();
         for i in 0..40u32 {
@@ -238,7 +406,10 @@ mod tests {
 
         let manifest = KvManifest::empty(9);
         let manifest_raw = manifest.encode().expect("encode manifest");
-        assert_eq!(KvManifest::decode(&manifest_raw).expect("decode manifest"), manifest);
+        assert_eq!(
+            KvManifest::decode(&manifest_raw).expect("decode manifest"),
+            manifest
+        );
 
         let corpus: Vec<&[u8]> = vec![&manifest_raw, footer_raw, idx_raw, &wal_blob];
         let mut rng = XorShift64(0x1234_5678_9ABC_DEF0u64);
@@ -337,5 +508,131 @@ mod tests {
         let (dropped, reclaimed_bottom) = merge_compaction_records(kept, true);
         assert_eq!(reclaimed_bottom, 1);
         assert!(dropped.is_empty());
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn no_std_lsm_engine_roundtrip_flush_compact_reopen_and_fence() {
+        use alloc::{boxed::Box, collections::VecDeque, rc::Rc};
+        use core::{
+            cell::RefCell,
+            future::Future,
+            pin::{Pin, pin},
+            task::{Context, Poll, Waker},
+        };
+        use s3_core::InMemoryObjectStore;
+
+        type BoxTask = Pin<Box<dyn Future<Output = ()>>>;
+
+        #[derive(Clone, Default)]
+        struct LocalTestRuntime {
+            tasks: Rc<RefCell<VecDeque<BoxTask>>>,
+        }
+
+        impl LsmRuntime for LocalTestRuntime {
+            fn spawn_foreground(&self, fut: Pin<Box<dyn Future<Output = ()>>>) {
+                self.tasks.borrow_mut().push_back(fut);
+            }
+            fn spawn_background(&self, fut: Pin<Box<dyn Future<Output = ()>>>) {
+                self.tasks.borrow_mut().push_back(fut);
+            }
+        }
+
+        impl LocalTestRuntime {
+            fn block_on<F: Future>(&self, fut: F) -> F::Output {
+                let w = Waker::noop();
+                let mut cx = Context::from_waker(w);
+                let mut main = pin!(fut);
+                for _ in 0..10_000 {
+                    if let Poll::Ready(out) = main.as_mut().poll(&mut cx) {
+                        // Drain any remaining background tasks once
+                        let mut rem = VecDeque::new();
+                        while let Some(mut t) = self.tasks.borrow_mut().pop_front() {
+                            if t.as_mut().poll(&mut cx).is_pending() {
+                                rem.push_back(t);
+                            }
+                        }
+                        self.tasks.borrow_mut().extend(rem);
+                        return out;
+                    }
+                    let task = self.tasks.borrow_mut().pop_front();
+                    if let Some(mut t) = task
+                        && t.as_mut().poll(&mut cx).is_pending()
+                    {
+                        self.tasks.borrow_mut().push_back(t);
+                    }
+                }
+                panic!("LocalTestRuntime exceeded poll budget");
+            }
+        }
+
+        let rt = LocalTestRuntime::default();
+        let store = InMemoryObjectStore::new();
+        let cache = InMemoryBlockCache::new(256 * 1024);
+        let ent = TestEntropy::new(0xfeed_cafe);
+        let kms = Arc::new(
+            StaticKeyKms::new("metal-kek", [0x5a; 32])
+                .unwrap()
+                .with_entropy(ent.clone()),
+        );
+        let cfg = LsmStoreConfig::new("metal-kv")
+            .with_pipeline(
+                EnvelopePipeline::new(CompressionCodec::Lz4)
+                    .with_kms(kms)
+                    .with_entropy(ent),
+            )
+            .with_memtable_max_bytes(512)
+            .with_sst_block_bytes(256)
+            .with_l0_compaction_threshold(2);
+
+        rt.block_on(async {
+            let eng = LsmEngine::open(store.clone(), cache.clone(), rt.clone(), cfg.clone(), 1)
+                .await
+                .expect("open epoch 1");
+            for i in 0..20u32 {
+                eng.put(format!("k:{i:02}"), format!("v:{i:02}"))
+                    .await
+                    .expect("put");
+            }
+            eng.delete(b"k:05").await.expect("delete");
+            assert_eq!(eng.get(b"k:05").await.unwrap(), None);
+            assert_eq!(eng.get(b"k:10").await.unwrap(), Some(b"v:10".to_vec()));
+
+            eng.compact_all().await.expect("compact_all");
+            assert_eq!(eng.level_sst_count(0), 0);
+            assert!(eng.level_sst_count(1) >= 1);
+
+            let fwd = eng.scan_prefix(b"k:1", 5).await.unwrap();
+            assert_eq!(fwd.len(), 5);
+            assert_eq!(fwd[0].0, b"k:10");
+            let rev = eng.scan_prefix_reverse(b"k:1", 3).await.unwrap();
+            assert_eq!(rev.len(), 3);
+            assert_eq!(rev[0].0, b"k:19");
+
+            // Cold reopen at epoch 2 with NoopBlockCache reads back compacted SSTables
+            let eng2 = LsmEngine::open(
+                store.clone(),
+                NoopBlockCache,
+                rt.clone(),
+                cfg.clone(),
+                2,
+            )
+            .await
+            .expect("reopen epoch 2");
+            assert_eq!(eng2.get(b"k:05").await.unwrap(), None);
+            assert_eq!(eng2.get(b"k:19").await.unwrap(), Some(b"v:19".to_vec()));
+
+            // Stale epoch 1 writer is fenced out cleanly
+            let fenced = eng.put(b"k:99", b"stale").await;
+            assert!(matches!(
+                fenced,
+                Err(LsmError::FencedOut {
+                    local_epoch: 1,
+                    observed_epoch: 2,
+                    ..
+                })
+            ));
+            eng2.close().await.unwrap();
+        });
     }
 }

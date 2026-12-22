@@ -1,6 +1,7 @@
 //! Error types for pure sans-IO LSM encoding, decoding, compression, encryption,
 //! and configuration validation.
 
+use alloc::string::String;
 use core::fmt;
 
 /// Errors returned by [`crate`] codecs, Bloom filters, envelope encryption,
@@ -28,4 +29,4 @@ impl fmt::Display for LsmCoreError {
     }
 }
 
-impl std::error::Error for LsmCoreError {}
+impl core::error::Error for LsmCoreError {}
