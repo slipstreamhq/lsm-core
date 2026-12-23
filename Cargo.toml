@@ -21,6 +21,6 @@ engine  = ["dep:s3-core"]
 aes-gcm   = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 getrandom = { version = "0.2", optional = true }
 lz4_flex  = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
-s3-core   = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "0e43ea6", default-features = false, optional = true }
+s3-core   = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "93bcf10", default-features = false, optional = true }
 zeroize   = { version = "1", default-features = false, features = ["alloc"] }
 zstd      = { version = "0.13", optional = true }
