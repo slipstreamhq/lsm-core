@@ -302,6 +302,36 @@ impl LsmKeySpace {
             )
         }
     }
+
+    /// Key for a durable projection offset checkpoint (`.../offsets/<hex>.off`).
+    ///
+    /// Lowercase hex encoding is bijective (collision-free) and strictly path-traversal-safe
+    /// for arbitrary UTF-8 projection names.
+    ///
+    /// # Errors
+    /// Returns [`LsmCoreError::InvalidConfig`] if `projection_name` is empty or the resulting
+    /// object key exceeds [`MAX_OBJECT_KEY_BYTES`].
+    pub fn offset_key(&self, projection_name: &str) -> Result<String, LsmCoreError> {
+        if projection_name.is_empty() || projection_name.len() > 256 {
+            return Err(LsmCoreError::InvalidConfig(format!(
+                "invalid projection_name length {}",
+                projection_name.len()
+            )));
+        }
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut stem = String::with_capacity(projection_name.len() * 2);
+        for &b in projection_name.as_bytes() {
+            stem.push(HEX[(b >> 4) as usize] as char);
+            stem.push(HEX[(b & 0x0F) as usize] as char);
+        }
+        let key = if self.base_prefix.is_empty() {
+            format!("offsets/{stem}.off")
+        } else {
+            format!("{}/offsets/{stem}.off", self.base_prefix)
+        };
+        validate_object_key(&key)?;
+        Ok(key)
+    }
 }
 
 /// Metadata descriptor for one uncompacted KV WAL batch recorded inside [`KvManifest`].

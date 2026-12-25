@@ -632,6 +632,55 @@ impl<S: ObjectStore, C: LsmBlockCache, Rt: LsmRuntime> LsmEngine<S, C, Rt> {
         self.inner.borrow().fenced_by
     }
 
+    /// Returns `true` if this engine has been closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.inner.borrow().closed
+    }
+
+    /// Returns `true` if any active or frozen MemTable holds unflushed entries.
+    #[must_use]
+    pub fn has_pending_memtable(&self) -> bool {
+        let inner = self.inner.borrow();
+        !inner.active_memtable.is_empty() || !inner.frozen_memtables.is_empty()
+    }
+
+    /// Returns the number of uncompacted WAL batch objects currently referenced by the manifest.
+    #[must_use]
+    pub fn uncompacted_wal_batches(&self) -> usize {
+        self.inner.borrow().manifest.wal_batches.len()
+    }
+
+    /// Returns `true` if a MemTable flush to L0 SSTable is currently executing.
+    #[must_use]
+    pub fn is_flush_in_progress(&self) -> bool {
+        self.inner.borrow().flush_in_progress
+    }
+
+    /// Returns a cloned handle to the configured [`LsmRuntime`].
+    #[must_use]
+    pub fn runtime(&self) -> Rt {
+        self.inner.borrow().runtime.clone()
+    }
+
+    /// Returns a cloned handle to the configured [`LsmBlockCache`].
+    #[must_use]
+    pub fn cache(&self) -> C {
+        self.inner.borrow().cache.clone()
+    }
+
+    /// Returns a cloned `Rc` handle to the underlying [`ObjectStore`].
+    #[must_use]
+    pub fn store(&self) -> Rc<S> {
+        Rc::clone(&self.inner.borrow().store)
+    }
+
+    /// Returns a cloned copy of the engine's [`LsmStoreConfig`].
+    #[must_use]
+    pub fn config(&self) -> LsmStoreConfig {
+        self.inner.borrow().config.clone()
+    }
+
     /// Returns the number of SSTables currently stored at LSM level `level`.
     #[must_use]
     pub fn level_sst_count(&self, level: usize) -> usize {

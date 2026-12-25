@@ -30,6 +30,9 @@ pub mod engine;
 pub mod engine_error;
 pub mod error;
 #[cfg(feature = "engine")]
+pub mod journal;
+pub mod journal_codec;
+#[cfg(feature = "engine")]
 mod oneshot;
 pub mod pipeline;
 pub mod sstable;
@@ -41,6 +44,9 @@ pub use crate::{
         LsmRuntime, LsmStoreConfig, LsmStoreMetrics, NoopBlockCache,
     },
     engine_error::LsmError,
+    journal::{
+        JournalAppendItem, LsmJournal, LsmJournalConfig, LsmJournalError, LsmJournalMetrics,
+    },
 };
 #[cfg(feature = "std")]
 pub use crate::pipeline::OsEntropy;
@@ -51,6 +57,18 @@ pub use crate::{
         merge_compaction_records, pick_compaction_plan, split_records_into_sst_chunks,
     },
     error::LsmCoreError,
+    journal_codec::{
+        EntityMetaRecord, JOURNAL_VALUE_VERSION, JournalEventRecord, JournalProjectionOffset,
+        JournalSnapshotRecord, MAX_JOURNAL_ENTITY_ID_BYTES, MAX_JOURNAL_PROJECTION_NAME_BYTES,
+        MAX_JOURNAL_TAG_BYTES, MAX_JOURNAL_TAGS_PER_EVENT, NS_JOURNAL_EVENT, NS_JOURNAL_META,
+        NS_JOURNAL_OFFSET, NS_JOURNAL_SNAPSHOT, NS_JOURNAL_TAG, decode_escaped_segment,
+        decode_event_key, decode_event_value, decode_meta_value, decode_offset_blob,
+        decode_offset_value, decode_snapshot_value, decode_tag_key, decode_tag_value,
+        encode_escaped_segment, encode_event_key, encode_event_prefix, encode_event_prefix_end,
+        encode_event_value, encode_meta_key, encode_meta_value, encode_offset_blob,
+        encode_offset_key, encode_offset_value, encode_snapshot_key, encode_snapshot_value,
+        encode_tag_key, encode_tag_prefix, encode_tag_prefix_end, encode_tag_value,
+    },
     pipeline::{
         CompressionCodec, ENVELOPE_MAGIC, ENVELOPE_VERSION, EntropySource, EnvelopePipeline,
         KmsProvider, MAX_ENVELOPE_RAW_BYTES, MAX_KEY_ID_BYTES, MAX_WRAPPED_DEK_BYTES,
@@ -633,6 +651,381 @@ mod tests {
                 })
             ));
             eng2.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn journal_codec_order_preserving_nul_escaping_and_hostile_fuzz() {
+        // Verify strict lexicographic ordering and prefix isolation across tricky UTF-8 + NUL keys.
+        let ids = ["a", "a\0", "a\0a", "a-1", "a\u{00e9}", "b"];
+        let encoded_prefixes: Vec<Vec<u8>> =
+            ids.iter().map(|id| encode_event_prefix(id).unwrap()).collect();
+        for w in encoded_prefixes.windows(2) {
+            assert!(w[0] < w[1], "order violated: {:?} vs {:?}", w[0], w[1]);
+            assert!(!w[1].starts_with(&w[0]), "prefix collision: {:?} vs {:?}", w[0], w[1]);
+        }
+
+        let ek = encode_event_key("wallet\0-α", 42).unwrap();
+        assert_eq!(decode_event_key(&ek).unwrap(), (alloc::string::String::from("wallet\0-α"), 42));
+        assert!(encode_event_key("wallet-a", 1).unwrap() < encode_event_key("wallet-a", 2).unwrap());
+
+        let tk = encode_tag_key("ledger\0tag", 99).unwrap();
+        assert_eq!(decode_tag_key(&tk).unwrap(), (alloc::string::String::from("ledger\0tag"), 99));
+
+        let ev_val = encode_event_value(
+            12345,
+            &[alloc::string::String::from("tx"), alloc::string::String::from("vip")],
+            b"payload-bytes",
+        )
+        .unwrap();
+        let ev_dec = decode_event_value(alloc::string::String::from("wallet-a"), 7, &ev_val).unwrap();
+        assert_eq!(ev_dec.timestamp_ns, 12345);
+        assert_eq!(ev_dec.tags, vec!["tx", "vip"]);
+        assert_eq!(ev_dec.payload, b"payload-bytes");
+
+        let meta = EntityMetaRecord {
+            last_seq_nr: 17,
+            deleted_to: 9,
+        };
+        let meta_val = encode_meta_value(meta);
+        assert_eq!(decode_meta_value(&meta_val).unwrap(), meta);
+
+        let snap_val = encode_snapshot_value(17, 99_000, b"snap-state").unwrap();
+        let snap_dec = decode_snapshot_value(&snap_val).unwrap();
+        assert_eq!(snap_dec.seq_nr, 17);
+        assert_eq!(snap_dec.timestamp_ns, 99_000);
+        assert_eq!(snap_dec.payload, b"snap-state");
+
+        let tag_val = encode_tag_value(
+            "wallet-a",
+            7,
+            12345,
+            &[alloc::string::String::from("tx")],
+            b"payload-bytes",
+        )
+        .unwrap();
+        assert_eq!(decode_tag_value(&tag_val).unwrap().entity_id, "wallet-a");
+
+        let off = JournalProjectionOffset::new(0, 77);
+        let off_blob = encode_offset_blob(off);
+        assert_eq!(decode_offset_blob(&off_blob).unwrap(), off);
+        let mut bad_off = off_blob;
+        bad_off[10] ^= 0x80;
+        assert!(decode_offset_blob(&bad_off).is_err());
+
+        // Hostile fuzz across 20,000 arbitrary/mutated byte buffers: zero panics.
+        let corpus: Vec<&[u8]> = vec![&ek, &tk, &ev_val, &meta_val, &snap_val, &tag_val, &off_blob];
+        let mut rng = XorShift64(0xCAFE_BABE_1234_5678);
+        for iter in 0..20_000usize {
+            let buf = if iter % 3 == 0 {
+                let len = rng.next_usize(128);
+                let mut b = vec![0u8; len];
+                for slot in &mut b {
+                    *slot = (rng.next_u64() & 0xFF) as u8;
+                }
+                b
+            } else {
+                let base = corpus[iter % corpus.len()];
+                let mut b = base.to_vec();
+                match rng.next_usize(3) {
+                    0 if !b.is_empty() => b.truncate(rng.next_usize(b.len())),
+                    1 if !b.is_empty() => {
+                        for _ in 0..=rng.next_usize(4) {
+                            let p = rng.next_usize(b.len());
+                            b[p] ^= 1u8 << rng.next_usize(8);
+                        }
+                    }
+                    _ => {
+                        for _ in 0..rng.next_usize(16) {
+                            b.push((rng.next_u64() & 0xFF) as u8);
+                        }
+                    }
+                }
+                b
+            };
+            let _ = decode_escaped_segment(&buf);
+            let _ = decode_event_key(&buf);
+            let _ = decode_tag_key(&buf);
+            let _ = decode_event_value(alloc::string::String::from("e"), 1, &buf);
+            let _ = decode_meta_value(&buf);
+            let _ = decode_snapshot_value(&buf);
+            let _ = decode_tag_value(&buf);
+            let _ = decode_offset_value(&buf);
+            let _ = decode_offset_blob(&buf);
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn no_std_lsm_journal_compaction_bloom_skip_tag_index_snapshots_and_fencing() {
+        use alloc::{boxed::Box, collections::VecDeque, rc::Rc};
+        use core::{
+            cell::RefCell,
+            future::Future,
+            pin::{Pin, pin},
+            task::{Context, Poll, Waker},
+        };
+        use s3_core::{FaultInjectingObjectStore, InMemoryObjectStore};
+
+        type BoxTask = Pin<Box<dyn Future<Output = ()>>>;
+
+        #[derive(Clone, Default)]
+        struct LocalTestRuntime {
+            tasks: Rc<RefCell<VecDeque<BoxTask>>>,
+        }
+
+        impl LsmRuntime for LocalTestRuntime {
+            fn spawn_foreground(&self, fut: Pin<Box<dyn Future<Output = ()>>>) {
+                self.tasks.borrow_mut().push_back(fut);
+            }
+            fn spawn_background(&self, fut: Pin<Box<dyn Future<Output = ()>>>) {
+                self.tasks.borrow_mut().push_back(fut);
+            }
+        }
+
+        impl LocalTestRuntime {
+            fn block_on<F: Future>(&self, fut: F) -> F::Output {
+                let w = Waker::noop();
+                let mut cx = Context::from_waker(w);
+                let mut main = pin!(fut);
+                for _ in 0..20_000 {
+                    if let Poll::Ready(out) = main.as_mut().poll(&mut cx) {
+                        return out;
+                    }
+                    let task = self.tasks.borrow_mut().pop_front();
+                    if let Some(mut t) = task
+                        && t.as_mut().poll(&mut cx).is_pending()
+                    {
+                        self.tasks.borrow_mut().push_back(t);
+                    }
+                }
+                panic!("LocalTestRuntime exceeded poll budget");
+            }
+        }
+
+        let rt = LocalTestRuntime::default();
+        let store = InMemoryObjectStore::new();
+        let cache = InMemoryBlockCache::new(512 * 1024);
+        let ent = TestEntropy::new(0x0102_0304);
+        let kms = Arc::new(
+            StaticKeyKms::new("j-kek", [0x44; 32])
+                .unwrap()
+                .with_entropy(ent.clone()),
+        );
+        let cfg = LsmJournalConfig::new("actor-journal")
+            .with_pipeline(
+                EnvelopePipeline::new(CompressionCodec::Lz4)
+                    .with_kms(kms)
+                    .with_entropy(ent),
+            )
+            .with_sst_block_bytes(256)
+            .with_bloom_bits_per_key(12)
+            .with_compaction_wal_batch_threshold(0)
+            .with_l0_compaction_threshold(2);
+
+        rt.block_on(async {
+            let j1 = LsmJournal::open(store.clone(), cache.clone(), rt.clone(), cfg.clone(), 1)
+                .await
+                .expect("open j1");
+
+            assert_eq!(
+                j1.append_events(
+                    "wallet-a",
+                    0,
+                    100,
+                    vec![b"c100".to_vec(), b"c50".to_vec(), b"c25".to_vec()],
+                    vec![
+                        vec![alloc::string::String::from("wallet-tx")],
+                        vec![alloc::string::String::from("wallet-tx")],
+                        vec![alloc::string::String::from("wallet-tx")],
+                    ],
+                )
+                .await
+                .unwrap(),
+                3
+            );
+            j1.save_snapshot("wallet-a", 3, 101, b"175").await.unwrap();
+            j1.delete_events_to("wallet-a", 3).await.unwrap();
+            assert_eq!(
+                j1.append_events(
+                    "wallet-a",
+                    3,
+                    102,
+                    vec![b"c10".to_vec()],
+                    vec![vec![alloc::string::String::from("wallet-tx")]],
+                )
+                .await
+                .unwrap(),
+                4
+            );
+            assert_eq!(
+                j1.append_events(
+                    "wallet-b",
+                    0,
+                    103,
+                    vec![b"b1".to_vec(), b"b2".to_vec()],
+                    vec![
+                        vec![alloc::string::String::from("wallet-tx")],
+                        vec![alloc::string::String::from("wallet-tx")],
+                    ],
+                )
+                .await
+                .unwrap(),
+                2
+            );
+
+            // Step 1: compact WAL -> L0 #1
+            assert!(j1.compact_now().await.unwrap() >= 1);
+            assert_eq!(j1.manifest().wal_batches.len(), 0);
+            assert_eq!(j1.manifest().total_sst_count(), 1);
+            assert_eq!(j1.engine().level_sst_count(0), 1);
+
+            // Step 2: write wallet-z -> compact WAL -> L0 #2 -> compact L0 -> L1
+            assert_eq!(
+                j1.append_events(
+                    "wallet-z",
+                    0,
+                    200,
+                    vec![b"z1".to_vec(), b"z2".to_vec(), b"z3".to_vec(), b"z4".to_vec()],
+                    vec![vec![alloc::string::String::from("wallet-tx")]; 4],
+                )
+                .await
+                .unwrap(),
+                4
+            );
+            assert!(j1.compact_now().await.unwrap() >= 1);
+            assert_eq!(j1.manifest().total_sst_count(), 2);
+
+            assert_eq!(j1.compact_now().await.unwrap(), 2);
+            assert_eq!(j1.manifest().total_sst_count(), 1);
+            assert_eq!(j1.engine().level_sst_count(1), 1);
+
+            // Tag index query + offset persistence (must NOT create a 2nd SSTable!)
+            let tagged = j1.load_events_by_tag("wallet-tx", None, 100).await.unwrap();
+            assert_eq!(tagged.len(), 10);
+            let last_off = tagged.last().unwrap().0;
+            j1.save_offset("ledger-proj", last_off).await.unwrap();
+            assert_eq!(j1.load_offset("ledger-proj").await.unwrap(), Some(last_off));
+            assert!(
+                j1.load_events_by_tag("wallet-tx", Some(last_off), 100)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            j1.close().await.unwrap();
+
+            // Cold reopen at epoch 2 with fresh cache: MUST do exactly 2 Range GETs (metadata only)
+            let fresh_cache = InMemoryBlockCache::new(512 * 1024);
+            let rg_before = store.stats().range_gets;
+            let j2 = LsmJournal::open(store.clone(), fresh_cache, rt.clone(), cfg.clone(), 2)
+                .await
+                .expect("cold open j2");
+            assert_eq!(store.stats().range_gets - rg_before, 2);
+
+            // Missing entity between wallet-b and wallet-z MUST Bloom-skip with 0 Range GETs
+            let rg_miss = store.stats().range_gets;
+            assert!(j2.load_events("wallet-m-missing", 1).await.unwrap().is_empty());
+            assert_eq!(store.stats().range_gets, rg_miss);
+            assert!(j2.metrics().bloom_skips >= 1);
+
+            // Cold read wallet-z hits S3 Range GET, second read hits block cache (0 Range GETs)
+            let rg_z0 = store.stats().range_gets;
+            let z_evs = j2.load_events("wallet-z", 1).await.unwrap();
+            assert_eq!(z_evs.len(), 4);
+            let rg_z1 = store.stats().range_gets;
+            assert!(rg_z1 > rg_z0);
+            let z_evs2 = j2.load_events("wallet-z", 1).await.unwrap();
+            assert_eq!(z_evs2.len(), 4);
+            assert_eq!(store.stats().range_gets, rg_z1);
+            assert!(j2.metrics().sst_cache_hits >= 1);
+
+            // Lazy SequenceConflict on cold entity wallet-b
+            let conflict = j2
+                .append_events("wallet-b", 0, 300, vec![b"bad".to_vec()], vec![])
+                .await;
+            assert!(matches!(
+                conflict,
+                Err(LsmJournalError::SequenceConflict {
+                    expected: 0,
+                    actual: 2,
+                    ..
+                })
+            ));
+
+            // wallet-a snapshot + surviving event 4 after delete_events_to(3)
+            let snap_a = j2.load_latest_snapshot("wallet-a").await.unwrap().unwrap();
+            assert_eq!((snap_a.seq_nr, snap_a.payload.as_slice()), (3, b"175".as_slice()));
+            let evs_a = j2.load_events("wallet-a", 1).await.unwrap();
+            assert_eq!(evs_a.len(), 1);
+            assert_eq!((evs_a[0].seq_nr, evs_a[0].payload.as_slice()), (4, b"c10".as_slice()));
+
+            // Compaction-stable tag offset still works after epoch-2 failover
+            assert!(
+                j2.load_events_by_tag("wallet-tx", Some(last_off), 100)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                j2.append_events(
+                    "wallet-z",
+                    4,
+                    301,
+                    vec![b"z5".to_vec()],
+                    vec![vec![alloc::string::String::from("wallet-tx")]],
+                )
+                .await
+                .unwrap(),
+                5
+            );
+            let after_failover = j2
+                .load_events_by_tag("wallet-tx", Some(last_off), 100)
+                .await
+                .unwrap();
+            assert_eq!(after_failover.len(), 1);
+            assert_eq!(after_failover[0].1.payload, b"z5");
+
+            // Transient PUT fault preserves exact seq_nr without dirty RAM mutation
+            let faulty = FaultInjectingObjectStore::new(store.clone());
+            let j3 = LsmJournal::open(faulty.clone(), NoopBlockCache, rt.clone(), cfg.clone(), 3)
+                .await
+                .expect("open j3");
+            faulty.fail_next_puts(1);
+            let tr = j3
+                .append_events("wallet-z", 5, 302, vec![b"fail".to_vec()], vec![])
+                .await;
+            assert!(matches!(tr, Err(LsmJournalError::Lsm(LsmError::Transient(_)))));
+            assert_eq!(
+                j3.append_events("wallet-z", 5, 303, vec![b"ok6".to_vec()], vec![])
+                    .await
+                    .unwrap(),
+                6
+            );
+
+            // Stale epoch-2 writer j2 is fenced out cleanly
+            let fenced = j2
+                .append_events("wallet-z", 5, 304, vec![b"zombie".to_vec()], vec![])
+                .await;
+            assert!(matches!(
+                fenced,
+                Err(LsmJournalError::Lsm(LsmError::FencedOut {
+                    local_epoch: 2,
+                    observed_epoch: 3,
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                j2.save_snapshot("wallet-z", 5, 304, b"zsnap").await,
+                Err(LsmJournalError::Lsm(LsmError::FencedOut { .. }))
+            ));
+            assert!(matches!(
+                j2.compact_now().await,
+                Err(LsmJournalError::Lsm(LsmError::FencedOut { .. }))
+            ));
+
+            j2.close().await.unwrap();
+            j3.close().await.unwrap();
         });
     }
 }
